@@ -65,6 +65,8 @@ export default function App() {
 
   const {
     state,
+    saveError,
+    retrySave,
     addTransaction,
     updateTransaction,
     deleteTransaction,
@@ -254,6 +256,23 @@ export default function App() {
 
   return (
     <div className="relative min-h-screen bg-[#140b06] text-stone-100 flex flex-col lg:flex-row overflow-x-hidden">
+      {saveError && (
+        <div
+          role="alert"
+          className="fixed top-3 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] flex items-center gap-3 px-4 py-2.5 rounded-xl border border-red-500/40 bg-red-950/95 text-red-100 text-xs shadow-xl"
+        >
+          <span>
+            <strong>No se guardó:</strong> {saveError} · Tus datos están a salvo en este dispositivo.
+          </span>
+          <button
+            type="button"
+            onClick={retrySave}
+            className="shrink-0 rounded-lg border border-red-300/40 px-2.5 py-1 font-semibold hover:bg-red-900/60"
+          >
+            Reintentar
+          </button>
+        </div>
+      )}
       {/* Ambient animated aurora */}
       <div
         aria-hidden="true"

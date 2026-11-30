@@ -15,6 +15,74 @@ export interface SubaccountSession {
   label: string;
 }
 
+function getDeviceId(): string {
+  let deviceId = window.localStorage.getItem(DEVICE_KEY);
+  if (!deviceId) {
+    deviceId = crypto.randomUUID();
+    window.localStorage.setItem(DEVICE_KEY, deviceId);
+  }
+  return deviceId;
+}
+
+function cachedSession(deviceId: string): SubaccountSession | null {
+  const token = window.localStorage.getItem(TOKEN_KEY);
+  if (!token) return null;
+  return {
+    token,
+    deviceId,
+    label: window.localStorage.getItem(LABEL_KEY) || 'Subcuenta',
+  };
+}
+
+/** Canjea un enlace de un solo uso por un token ligado a este dispositivo. */
+async function exchangeLink(
+  linkToken: string,
+  deviceId: string
+): Promise<SubaccountSession | null> {
+  try {
+    const response = await fetch(`${CM_URL}/api/sub/exchange`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Device-Id': deviceId,
+      },
+      body: JSON.stringify({ token: linkToken }),
+    });
+    if (!response.ok) return null;
+    const data = (await response.json()) as {
+      token: string;
+      sub: { label: string } | null;
+    };
+    if (!data.token) return null;
+    window.localStorage.setItem(TOKEN_KEY, data.token);
+    window.localStorage.removeItem(LINK_KEY);
+    if (data.sub?.label) window.localStorage.setItem(LABEL_KEY, data.sub.label);
+    return {
+      token: data.token,
+      deviceId,
+      label: data.sub?.label || 'Subcuenta',
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Comprueba que el token guardado siga siendo válido para este dispositivo. */
+async function isTokenValid(token: string, deviceId: string): Promise<boolean> {
+  try {
+    const response = await fetch(`${CM_URL}/api/sub/me`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Device-Id': deviceId,
+      },
+    });
+    return response.ok;
+  } catch {
+    // Error de red: no es prueba de que el token sea inválido. Se conserva.
+    return true;
+  }
+}
+
 export async function initSubaccount(): Promise<SubaccountSession | null> {
   const params = new URLSearchParams(window.location.search);
   const link = params.get('link');
@@ -26,43 +94,39 @@ export async function initSubaccount(): Promise<SubaccountSession | null> {
     window.history.replaceState({}, document.title, window.location.pathname);
   }
 
-  let deviceId = window.localStorage.getItem(DEVICE_KEY);
-  if (!deviceId) {
-    deviceId = crypto.randomUUID();
-    window.localStorage.setItem(DEVICE_KEY, deviceId);
-  }
-
-  const cached = window.localStorage.getItem(TOKEN_KEY);
-  if (cached) {
-    return {
-      token: cached,
-      deviceId,
-      label: window.localStorage.getItem(LABEL_KEY) || 'Subcuenta',
-    };
-  }
-
+  const deviceId = getDeviceId();
   const linkToken = window.localStorage.getItem(LINK_KEY);
-  if (!linkToken) return null;
 
-  const response = await fetch(`${CM_URL}/api/sub/exchange`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Device-Id': deviceId,
-    },
-    body: JSON.stringify({ token: linkToken }),
-  });
-  if (!response.ok) {
-    throw new Error('El enlace de vinculación no es válido o ya venció.');
+  // Un enlace nuevo SIEMPRE manda: sustituye a cualquier sesión anterior.
+  // Antes se devolvía el token cacheado primero, por lo que una subcuenta nueva
+  // seguía escribiendo en la antigua (403) y los datos parecían perderse.
+  if (linkToken) {
+    const session = await exchangeLink(linkToken, deviceId);
+    if (session) return session;
+    window.localStorage.removeItem(LINK_KEY);
+    const previous = cachedSession(deviceId);
+    if (previous && (await isTokenValid(previous.token, deviceId))) {
+      return previous;
+    }
+    window.localStorage.removeItem(TOKEN_KEY);
+    window.localStorage.removeItem(LABEL_KEY);
+    return null;
   }
-  const data = (await response.json()) as {
-    token: string;
-    sub: { label: string } | null;
-  };
-  window.localStorage.setItem(TOKEN_KEY, data.token);
-  window.localStorage.removeItem(LINK_KEY);
-  if (data.sub?.label) window.localStorage.setItem(LABEL_KEY, data.sub.label);
-  return { token: data.token, deviceId, label: data.sub?.label || 'Subcuenta' };
+
+  const session = cachedSession(deviceId);
+  if (session) {
+    if (await isTokenValid(session.token, deviceId)) return session;
+    window.localStorage.removeItem(TOKEN_KEY);
+    window.localStorage.removeItem(LABEL_KEY);
+  }
+  return null;
+}
+
+function errorMessage(fallback: string, response: Response): Promise<string> {
+  return response
+    .json()
+    .then((data: { error?: string }) => data.error || fallback)
+    .catch(() => fallback);
 }
 
 export async function fetchSubFinance(
@@ -74,7 +138,9 @@ export async function fetchSubFinance(
       'X-Device-Id': session.deviceId,
     },
   });
-  if (!response.ok) throw new Error('No se pudieron cargar los datos de la subcuenta.');
+  if (!response.ok) {
+    throw new Error(await errorMessage('No se pudieron cargar los datos de la subcuenta.', response));
+  }
   return (await response.json()) as FinanceState;
 }
 
@@ -91,5 +157,7 @@ export async function saveSubFinance(
     },
     body: JSON.stringify(state),
   });
-  if (!response.ok) throw new Error('No se pudieron guardar los datos de la subcuenta.');
+  if (!response.ok) {
+    throw new Error(await errorMessage('No se pudieron guardar los datos de la subcuenta.', response));
+  }
 }

@@ -237,20 +237,63 @@ export function useFinanceStore(remote: SubaccountSession | null = null) {
   const [state, setState] = useState<FinanceState>(() =>
     remote ? createEmptyState() : loadInitialState()
   );
+  const [saveError, setSaveError] = useState<string>('');
+  const [saveTick, setSaveTick] = useState(0);
   const remoteLoaded = useRef(false);
+  const skipSave = useRef(false);
+  const retryCount = useRef(0);
+  const backupKey = remote
+    ? `finanzapro_remote_state_${remote.token.slice(0, 16)}`
+    : 'finanzapro_remote_state';
 
   useEffect(() => {
     if (!remote) return;
+    let cancelled = false;
     remoteLoaded.current = false;
+    setSaveError('');
     fetchSubFinance(remote)
       .then((data) => {
-        setState(normalizeState(data) ?? createEmptyState());
+        if (cancelled) return;
+        let merged = normalizeState(data) ?? createEmptyState();
+        let recovered = 0;
+        // Recupera movimientos que no llegaron a guardarse por un fallo de red.
+        try {
+          const raw = window.localStorage.getItem(backupKey);
+          if (raw) {
+            const local = normalizeState(JSON.parse(raw));
+            if (local) {
+              const ids = new Set(merged.transactions.map((t) => t.id));
+              const extra = local.transactions.filter((t) => !ids.has(t.id));
+              if (extra.length) {
+                merged = {
+                  ...merged,
+                  transactions: [...extra, ...merged.transactions],
+                };
+                recovered = extra.length;
+              }
+            }
+          }
+        } catch {
+          /* copia local ilegible: se ignora */
+        }
+        setState(merged);
         remoteLoaded.current = true;
+        // Si se recuperaron movimientos hay que enviarlos; si no, no reenviar
+        // lo recién cargado para no sobrescribir datos más nuevos.
+        skipSave.current = recovered === 0;
       })
-      .catch(() => {
+      .catch((err) => {
+        if (cancelled) return;
         remoteLoaded.current = true;
+        skipSave.current = true;
+        setSaveError(
+          err instanceof Error ? err.message : 'No se pudieron cargar los datos.'
+        );
       });
-  }, [remote]);
+    return () => {
+      cancelled = true;
+    };
+  }, [remote, backupKey]);
 
   useEffect(() => {
     if (!remote) {
@@ -262,10 +305,55 @@ export function useFinanceStore(remote: SubaccountSession | null = null) {
       return;
     }
     if (!remoteLoaded.current) return;
-    saveSubFinance(remote, state).catch(() => {
-      // La siguiente edición volverá a intentarlo.
-    });
-  }, [state, remote]);
+    if (skipSave.current) {
+      skipSave.current = false;
+      return;
+    }
+    let cancelled = false;
+    let timer = 0;
+    const keepLocalCopy = () => {
+      try {
+        window.localStorage.setItem(backupKey, JSON.stringify(state));
+      } catch {
+        /* sin almacenamiento local */
+      }
+    };
+    const push = async () => {
+      try {
+        await saveSubFinance(remote, state);
+        retryCount.current = 0;
+        if (!cancelled) setSaveError('');
+        try {
+          window.localStorage.removeItem(backupKey);
+        } catch {
+          /* sin almacenamiento local */
+        }
+      } catch (err) {
+        if (cancelled) return;
+        // Nunca perder lo digitado: copia local + reintentos automáticos.
+        keepLocalCopy();
+        setSaveError(
+          err instanceof Error ? err.message : 'No se pudo guardar.'
+        );
+        retryCount.current = Math.min(retryCount.current + 1, 5);
+        if (retryCount.current < 5) {
+          timer = window.setTimeout(push, 3000 * retryCount.current);
+        }
+      }
+    };
+    keepLocalCopy();
+    timer = window.setTimeout(push, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [state, remote, backupKey, saveTick]);
+
+  const retrySave = useCallback(() => {
+    retryCount.current = 0;
+    setSaveError('');
+    setSaveTick((value) => value + 1);
+  }, []);
 
   const addTransaction = useCallback(
     (input: Omit<Transaction, 'id' | 'createdAt'>) => {
@@ -542,6 +630,8 @@ export function useFinanceStore(remote: SubaccountSession | null = null) {
 
   return {
     state,
+    saveError,
+    retrySave,
     addTransaction,
     updateTransaction,
     deleteTransaction,
